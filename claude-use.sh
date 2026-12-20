@@ -35,7 +35,7 @@ __claude_code_optional_export() {
 # ── Provider registry ───────────────────────────────────────
 
 claude-providers() {
-    printf '%s\n' zhipu deepseek aliyun dashscope aliyun-intl aliyun-coding packycode freemodel anthropic
+    printf '%s\n' zhipu deepseek aliyun dashscope aliyun-intl aliyun-coding packycode freemodel anthropic kimi
 }
 
 __claude_code_apply_provider() {
@@ -110,6 +110,20 @@ __claude_code_apply_provider() {
             subagent_model="${CLAUDE_CODE_FREEMODEL_SUBAGENT_MODEL:-}"
             ;;
 
+        kimi)
+            claude-kimi-start || return 1
+            provider="kimi"
+            base_url="http://localhost:${CLAUDE_CODE_KIMI_PROXY_PORT:-18888}"
+            api_key="kimi-proxy"
+            auth_token=""
+            credential_kind="api_key"
+            model="${CLAUDE_CODE_KIMI_MODEL:-kimi/kimi-k2.6}"
+            small_fast_model="${CLAUDE_CODE_KIMI_SMALL_FAST_MODEL:-}"
+            haiku_model="${CLAUDE_CODE_KIMI_DEFAULT_HAIKU_MODEL:-}"
+            sonnet_model="${CLAUDE_CODE_KIMI_DEFAULT_SONNET_MODEL:-}"
+            opus_model="${CLAUDE_CODE_KIMI_DEFAULT_OPUS_MODEL:-}"
+            subagent_model="${CLAUDE_CODE_KIMI_SUBAGENT_MODEL:-}"
+            ;;
         anthropic|claude)
             provider="anthropic"
             api_key="${CLAUDE_CODE_ANTHROPIC_API_KEY:-}"
@@ -125,28 +139,43 @@ __claude_code_apply_provider() {
             ;;
     esac
 
-    if [ "$provider" != "anthropic" ] && [ -z "$api_key" ] && [ -z "$auth_token" ]; then
+    if [ "$credential_kind" = "openai" ]; then
+        if [ -z "$api_key" ]; then
+            printf 'claude-use: credential for %s is missing. Edit %s first.\n' "$provider" "$__claude_code_provider_env" >&2
+            return 1
+        fi
+    elif [ "$provider" != "anthropic" ] && [ -z "$api_key" ] && [ -z "$auth_token" ]; then
         printf 'claude-use: credential for %s is missing. Edit %s first.\n' "$provider" "$__claude_code_provider_env" >&2
         return 1
     fi
 
     export CLAUDE_CODE_PROVIDER="$provider"
 
-    if [ "$provider" = "anthropic" ]; then
+    if [ "$credential_kind" = "openai" ]; then
+        export CLAUDE_CODE_USE_OPENAI=1
+        export OPENAI_BASE_URL="$base_url"
+        export OPENAI_API_KEY="$api_key"
+        __claude_code_optional_export OPENAI_MODEL "$model"
+        unset ANTHROPIC_BASE_URL
+        unset ANTHROPIC_AUTH_TOKEN
+        unset ANTHROPIC_API_KEY
+    elif [ "$provider" = "anthropic" ]; then
         unset ANTHROPIC_BASE_URL
     else
         export ANTHROPIC_BASE_URL="$base_url"
     fi
 
-    if [ "$credential_kind" = "api_key" ] && [ -n "$api_key" ]; then
-        export ANTHROPIC_API_KEY="$api_key"
-        unset ANTHROPIC_AUTH_TOKEN
-    elif [ -n "$auth_token" ]; then
-        export ANTHROPIC_AUTH_TOKEN="$auth_token"
-        unset ANTHROPIC_API_KEY
-    else
-        unset ANTHROPIC_API_KEY
-        unset ANTHROPIC_AUTH_TOKEN
+    if [ "$credential_kind" != "openai" ]; then
+        if [ "$credential_kind" = "api_key" ] && [ -n "$api_key" ]; then
+            export ANTHROPIC_API_KEY="$api_key"
+            unset ANTHROPIC_AUTH_TOKEN
+        elif [ -n "$auth_token" ]; then
+            export ANTHROPIC_AUTH_TOKEN="$auth_token"
+            unset ANTHROPIC_API_KEY
+        else
+            unset ANTHROPIC_API_KEY
+            unset ANTHROPIC_AUTH_TOKEN
+        fi
     fi
 
     __claude_code_optional_export ANTHROPIC_MODEL "$model"
@@ -161,15 +190,23 @@ __claude_code_apply_provider() {
 
 claude-which() {
     local credential="missing"
-    if [ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]; then
+    if [ "${CLAUDE_CODE_USE_OPENAI:-}" = "1" ]; then
+        credential="OPENAI_API_KEY=set"
+    elif [ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]; then
         credential="ANTHROPIC_AUTH_TOKEN=set"
     elif [ -n "${ANTHROPIC_API_KEY:-}" ]; then
         credential="ANTHROPIC_API_KEY=set"
     fi
 
     printf 'provider:         %s\n' "${CLAUDE_CODE_PROVIDER:-unknown}"
-    printf 'base_url:         %s\n' "${ANTHROPIC_BASE_URL:-<anthropic default>}"
-    printf 'model:            %s\n' "${ANTHROPIC_MODEL:-<claude code default>}"
+    if [ "${CLAUDE_CODE_USE_OPENAI:-}" = "1" ]; then
+        printf 'mode:             openai\n'
+        printf 'base_url:         %s\n' "${OPENAI_BASE_URL:-<openai default>}"
+        printf 'model:            %s\n' "${OPENAI_MODEL:-<unset>}"
+    else
+        printf 'base_url:         %s\n' "${ANTHROPIC_BASE_URL:-<anthropic default>}"
+        printf 'model:            %s\n' "${ANTHROPIC_MODEL:-<claude code default>}"
+    fi
     printf 'small_fast_model: %s\n' "${ANTHROPIC_SMALL_FAST_MODEL:-<unset>}"
     printf 'haiku_default:    %s\n' "${ANTHROPIC_DEFAULT_HAIKU_MODEL:-<unset>}"
     printf 'sonnet_default:   %s\n' "${ANTHROPIC_DEFAULT_SONNET_MODEL:-<unset>}"
@@ -212,6 +249,75 @@ claude-use() {
 
 claude-default() {
     claude-use --persist "$1"
+}
+
+# ── Kimi proxy management ────────────────────────────────────
+
+__claude_code_kimi_proxy_pidfile="/tmp/claude-kimi-proxy.pid"
+
+__claude_code_kimi_proxy_running() {
+    if [ -f "$__claude_code_kimi_proxy_pidfile" ]; then
+        local pid
+        pid=$(cat "$__claude_code_kimi_proxy_pidfile")
+        if kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+claude-kimi-start() {
+    __claude_code_load_provider_env
+    local target="${CLAUDE_CODE_KIMI_TARGET_URL:-}"
+    local key="${CLAUDE_CODE_KIMI_API_KEY:-}"
+    local port="${CLAUDE_CODE_KIMI_PROXY_PORT:-18888}"
+
+    if __claude_code_kimi_proxy_running; then
+        printf 'Kimi proxy is already running (pid %s)\n' "$(cat "$__claude_code_kimi_proxy_pidfile")"
+        return 0
+    fi
+
+    if [ -z "$key" ]; then
+        printf 'Error: CLAUDE_CODE_KIMI_API_KEY is not set in %s\n' "$__claude_code_provider_env" >&2
+        return 1
+    fi
+
+    printf 'Starting Kimi proxy on port %s -> %s\n' "$port" "${target:-DashScope}"
+    nohup python3 "$HOME/claude-use/anthropic-proxy.py" \
+        --port "$port" \
+        --target "$target" \
+        --api-key "$key" \
+        > /tmp/claude-kimi-proxy.log 2>&1 &
+    echo $! > "$__claude_code_kimi_proxy_pidfile"
+    sleep 1
+    if __claude_code_kimi_proxy_running; then
+        printf 'Kimi proxy started (pid %s)\n' "$(cat "$__claude_code_kimi_proxy_pidfile")"
+    else
+        printf 'Kimi proxy failed to start. Check /tmp/claude-kimi-proxy.log\n' >&2
+        return 1
+    fi
+}
+
+claude-kimi-stop() {
+    if __claude_code_kimi_proxy_running; then
+        local pid
+        pid=$(cat "$__claude_code_kimi_proxy_pidfile")
+        kill "$pid" 2>/dev/null
+        rm -f "$__claude_code_kimi_proxy_pidfile"
+        printf 'Kimi proxy stopped (pid %s)\n' "$pid"
+    else
+        printf 'Kimi proxy is not running\n'
+    fi
+}
+
+claude-kimi-status() {
+    if __claude_code_kimi_proxy_running; then
+        printf 'Kimi proxy is running (pid %s, port %s)\n' \
+            "$(cat "$__claude_code_kimi_proxy_pidfile")" \
+            "${CLAUDE_CODE_KIMI_PROXY_PORT:-18888}"
+    else
+        printf 'Kimi proxy is not running\n'
+    fi
 }
 
 # ── Auto-load on source ─────────────────────────────────────
